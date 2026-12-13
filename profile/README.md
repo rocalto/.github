@@ -1,4 +1,4 @@
-<h1 align="center">Rocalto</h1>
+<h1 align="center"><img src="https://raw.githubusercontent.com/rocalto/.github/main/profile/rocalto.png" width="64" height="64" alt="" align="middle"> Rocalto</h1>
 
 <p align="center">
   <strong>AI agents you can trust under fire.</strong><br>
