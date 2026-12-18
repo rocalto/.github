@@ -1,0 +1,148 @@
+name: Rocalto project sync
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: rocalto-project-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'rocalto/.github' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Create an installation token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: '6277117'
+          private-key: ${{ secrets.PROJECT_SYNC_PRIVATE_KEY }}
+          owner: rocalto
+      - name: Link open work and refresh the private project summary
+        shell: python
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          import datetime as dt
+          import json, os, sys, time, urllib.request
+          from collections import defaultdict
+
+          org = 'rocalto'
+          now = dt.datetime.now(dt.timezone.utc)
+          today = now.date().isoformat()
+          week = (now - dt.timedelta(days=7)).strftime('%Y-%m-%dT%H:%M:%SZ')
+          start, end = '<!-- workstreams:start -->', '<!-- workstreams:end -->'
+
+          def api(path, payload=None):
+              data = json.dumps(payload).encode() if payload else None
+              req = urllib.request.Request('https://api.github.com/' + path, data, {
+                  'Authorization': 'Bearer ' + os.environ['APP_TOKEN'],
+                  'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=40) as response:
+                  return json.load(response)
+
+          def pages(path, field=None):
+              page = 1
+              while True:
+                  result = api(path + ('&' if '?' in path else '?') + f'per_page=100&page={page}')
+                  rows = result[field] if field else result
+                  yield from rows
+                  if len(rows) < 100:
+                      break
+                  page += 1
+
+          def graphql(query, **variables):
+              response = api('graphql', dict(query=query, variables=variables))
+              if response.get('errors'):
+                  raise RuntimeError('GraphQL request failed')
+              return response['data']
+
+          def project():
+              result = graphql('''query { organization(login:"rocalto") {
+                  projectV2(number:4) { id public readme } } }''')['organization']['projectV2']
+              if result['public']:
+                  raise RuntimeError('Private project required')
+              return result
+
+          def sync():
+              p = project()
+              pid = p['id']
+              original = p['readme'] or ''
+              stamp = 'Updated ' + today + ' at '
+              daily = stamp not in original or os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+              linked = set()
+              cursor = None
+              while True:
+                  batch = graphql('''query($id:ID!, $after:String) { node(id:$id) {
+                      ... on ProjectV2 { items(first:100, after:$after) {
+                          nodes { content { ... on Issue { id } ... on PullRequest { id } } }
+                          pageInfo { hasNextPage endCursor } } } } }''', id=pid, after=cursor)['node']['items']
+                  linked.update((item['content'] or {}).get('id') for item in batch['nodes'])
+                  if not batch['pageInfo']['hasNextPage']:
+                      break
+                  cursor = batch['pageInfo']['endCursor']
+
+              stats = defaultdict(lambda: [0, 0, 0, 0, ''])
+              missing = set()
+              for repo in pages('installation/repositories', 'repositories'):
+                  if repo['owner']['login'].lower() != org:
+                      continue
+                  name = repo['name']
+                  group = name.rsplit('-', 1)[0] if name.endswith(('-desktop', '-backend', '-website', '-guide', '-archive')) else name
+                  row = stats[group]
+                  path = f'repos/{org}/{name}/issues?state='
+                  for issue in pages(path + 'open'):
+                      row[int('pull_request' in issue)] += 1
+                      row[4] = max(row[4], issue['updated_at'])
+                      if issue['node_id'] not in linked:
+                          missing.add(issue['node_id'])
+                  if daily:
+                      row[4] = max(row[4], repo.get('pushed_at') or '')
+                      for issue in pages(path + 'closed&sort=updated&direction=desc'):
+                          row[4] = max(row[4], issue['updated_at'])
+                          if issue['updated_at'] < week:
+                              break
+                          if 'pull_request' in issue:
+                              if (issue['pull_request'].get('merged_at') or '') >= week:
+                                  row[3] += 1
+                          elif (issue['closed_at'] or '') >= week and issue.get('state_reason') not in ('not_planned', 'duplicate'):
+                              row[2] += 1
+              if not stats:
+                  raise RuntimeError('No repositories available')
+              for item in missing:
+                  graphql('''mutation($project:ID!, $item:ID!) { addProjectV2ItemById(
+                      input:{projectId:$project, contentId:$item}) { item { id } } }''', project=pid, item=item)
+                  time.sleep(1)
+              if not daily:
+                  return
+              lines = [start, '## Executive summary', '', stamp + now.strftime('%H:%M UTC.'), '',
+                       '| Workstream | Open issues | Open pull requests | Issues completed | Pull requests merged | Last activity |',
+                       '| --- | ---: | ---: | ---: | ---: | --- |']
+              for name, (issues, pulls, done, merged, last) in sorted(stats.items(), key=lambda entry: entry[1][4], reverse=True):
+                  lines.append(f'| {name} | {issues} | {pulls} | {done} | {merged} | {last[:10] or "Unknown"} |')
+              lines.extend(['', 'Completion and merge counts cover the past seven days. Last activity includes pushes and updates to issues or pull requests.', '',
+                            'GitHub Actions checks all repositories hourly for open issues and pull requests. The summary refreshes daily.', end])
+              block = '\n'.join(lines)
+              current = project()['readme'] or ''
+              if current != original or current.count(start) != current.count(end) or current.count(start) > 1:
+                  raise RuntimeError('Review README edits')
+              if start in current:
+                  before, _, rest = current.partition(start)
+                  if end not in rest:
+                      raise RuntimeError('Invalid summary markers')
+                  updated = before + block + rest.partition(end)[2]
+              else:
+                  updated = block + '\n\n' + current
+              graphql('''mutation($id:ID!, $body:String!) { updateProjectV2(
+                  input:{projectId:$id, readme:$body}) { projectV2 { id } } }''', id=pid, body=updated)
+              if project()['readme'] != updated:
+                  raise RuntimeError('Summary verification failed')
+
+          try:
+              sync()
+          except Exception as error:
+              print('::error::Project sync failed at line', error.__traceback__.tb_next.tb_lineno, type(error).__name__, getattr(error, 'code', ''))
+              sys.exit(1)
+          print('Project sync completed.')
