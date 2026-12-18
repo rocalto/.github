@@ -128,13 +128,13 @@ jobs:
               draft = item['content']
               body = draft['body']
               entries = []
-              summary = []
-              for url, causes in sorted(reasons.items()):
+              groups = defaultdict(list)
+              for url, causes in sorted(reasons.items(), key=lambda pair: (pair[0].rsplit('/', 1)[0], int(pair[0].split('/')[-1]))):
                   cause = ', '.join(sorted(causes))
                   path = url.split('/')
                   ref = f'{path[-3]}#{path[-1]}'
                   entries.append(f'* {cause}: [{ref}]({url})')
-                  summary.append(f'{cause}: {url}')
+                  groups[cause].append(url)
               block = ''
               if entries:
                   block = '\n'.join([START, '### Needs attention', '', *entries, END])
@@ -150,9 +150,17 @@ jobs:
                       updateProjectV2DraftIssue(input:$input) { clientMutationId }
                   }''', input=dict(draftIssueId=draft['id'], body=updated))
                   time.sleep(1)
+              summary = []
+              for cause, urls in sorted(groups.items()):
+                  count = len(urls)
+                  if cause == 'No PR update for 3+ days':
+                      label = f"{count} {'PR' if count == 1 else 'PRs'} idle 3+ days"
+                  else:
+                      label = f'{count} {cause.lower()}'
+                  summary.append(label + ' ' + ' '.join(urls))
               text = ' | '.join(summary)
-              if len(text) > 240:
-                  return f'{summary[0]} | +{len(summary)-1} more in details'
+              if len(text) > 900:
+                  return f'{len(entries)} items in details | ' + text[:850].rsplit(' ', 1)[0]
               return text
 
           def refresh_overview(pid, stats, drafts, statuses, reasons):
@@ -245,7 +253,7 @@ jobs:
                       for pr in pages(f'repos/{org}/{name}/pulls?state=open'):
                           if not pr.get('draft') and pr['updated_at'] < review_cutoff:
                               waiting.add(group)
-                              reasons[group][pr['html_url']].add('PR idle 3d+')
+                              reasons[group][pr['html_url']].add('No PR update for 3+ days')
                   row[4] = max(row[4], repo.get('pushed_at') or '')
                   for issue in pages(path + 'closed&sort=updated&direction=desc'):
                       row[4] = max(row[4], issue['updated_at'])
