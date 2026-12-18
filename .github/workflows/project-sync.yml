@@ -68,7 +68,7 @@ jobs:
 
           MARKER = '<!-- rocalto-overview:'
           METRICS = {'Open issues': 'NUMBER', 'Open PRs': 'NUMBER',
-                     'Done 7d': 'NUMBER', 'Merged 7d': 'NUMBER', 'Last activity': 'DATE'}
+                     'Done 7d': 'NUMBER', 'Merged 7d': 'NUMBER', 'Last activity': 'DATE', 'Attention reason': 'TEXT'}
 
           def overview_fields(pid):
               fields = graphql('''query($id:ID!) { node(id:$id) { ... on ProjectV2 {
@@ -120,7 +120,42 @@ jobs:
                                    singleSelectOptions=choices))['createProjectV2Field']['projectV2Field']
               return field['id'], {option['name']: option['id'] for option in field['options']}
 
-          def refresh_overview(pid, stats, drafts, statuses):
+          REASON = 'Attention reason'
+          START = '<!-- attention:start -->'
+          END = '<!-- attention:end -->'
+
+          def attention_details(item, reasons):
+              draft = item['content']
+              body = draft['body']
+              entries = []
+              summary = []
+              for url, causes in sorted(reasons.items()):
+                  cause = ', '.join(sorted(causes))
+                  path = url.split('/')
+                  ref = f'{path[-3]}#{path[-1]}'
+                  entries.append(f'* {cause}: [{ref}]({url})')
+                  summary.append(f'{cause}: {url}')
+              block = ''
+              if entries:
+                  block = '\n'.join([START, '### Needs attention', '', *entries, END])
+              if START in body:
+                  prefix, _, tail = body.partition(START)
+                  if END not in tail:
+                      raise RuntimeError('Attention section has no end marker')
+                  updated = prefix + block + tail.partition(END)[2]
+              else:
+                  updated = body.rstrip() + '\n\n' + block if block else body
+              if updated != body:
+                  graphql('''mutation($input:UpdateProjectV2DraftIssueInput!) {
+                      updateProjectV2DraftIssue(input:$input) { clientMutationId }
+                  }''', input=dict(draftIssueId=draft['id'], body=updated))
+                  time.sleep(1)
+              text = ' | '.join(summary)
+              if len(text) > 240:
+                  return f'{summary[0]} | +{len(summary)-1} more in details'
+              return text
+
+          def refresh_overview(pid, stats, drafts, statuses, reasons):
               fields = overview_fields(pid)
               status_id, options = status_field(pid)
               fields[STATUS] = status_id
@@ -132,11 +167,17 @@ jobs:
                                      'in the last seven days. Merged counts pull requests merged in that period. '
                                      'Last activity includes pushes and issue or pull request updates.')
                       item = graphql('''mutation($input:AddProjectV2DraftIssueInput!) {
-                          addProjectV2DraftIssue(input:$input) { projectItem { id } }
+                          addProjectV2DraftIssue(input:$input) { projectItem { id content { ... on DraftIssue { id body } } } }
                       }''', input=dict(projectId=pid, title=name, body=description))['addProjectV2DraftIssue']['projectItem']
+                  reason = attention_details(item, reasons[name] if statuses[name] == 'Needs attention' else {})
                   values = item.get('fieldValues', {}).get('nodes', [])
-                  current = {v['field']['name']: v.get('number', v.get('date', v.get('optionId'))) for v in values if v and v.get('field')}
-                  for field, value in zip(fields, metrics[:4] + [metrics[4][:10], options[statuses[name]]]):
+                  current = {v['field']['name']: v.get('number', v.get('date', v.get('optionId', v.get('text')))) for v in values if v and v.get('field')}
+                  for field, value in zip(fields, metrics[:4] + [metrics[4][:10], reason, options[statuses[name]]]):
+                      if field == REASON and not value and current.get(field):
+                          graphql('''mutation($input:ClearProjectV2ItemFieldValueInput!) {
+                              clearProjectV2ItemFieldValue(input:$input) { clientMutationId }
+                          }''', input=dict(projectId=pid, itemId=item['id'], fieldId=fields[field]))
+                          time.sleep(1)
                       if value == '' or current.get(field) == value:
                           continue
                       key = 'singleSelectOptionId' if field == STATUS else METRICS[field].lower()
@@ -159,9 +200,10 @@ jobs:
                       ... on ProjectV2 { items(first:100, after:$after) {
                           nodes {
                               id
-                              content { ... on Issue { id } ... on PullRequest { id } ... on DraftIssue { body } }
+                              content { ... on Issue { id } ... on PullRequest { id } ... on DraftIssue { id body } }
                               fieldValues(first:30) { nodes {
                                   ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2Field { name } } }
+                                  ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2Field { name } } }
                                   ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2SingleSelectField { name } } }
                                   ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { name } } }
                               } }
@@ -179,6 +221,7 @@ jobs:
               stats = defaultdict(lambda: [0, 0, 0, 0, ''])
               missing = set()
               flagged, waiting = set(), set()
+              reasons = defaultdict(lambda: defaultdict(set))
               for repo in pages('installation/repositories', 'repositories'):
                   if repo['owner']['login'].lower() != org:
                       continue
@@ -188,7 +231,9 @@ jobs:
                   path = f'repos/{org}/{name}/issues?state='
                   check_pulls = False
                   for issue in pages(path + 'open'):
-                      if any(label['name'].casefold() in {'blocked', 'urgent'} for label in issue['labels']):
+                      labels = {label['name'].casefold() for label in issue['labels']} & {'blocked', 'urgent'}
+                      if labels:
+                          reasons[group][issue['html_url']].update(label.capitalize() for label in labels)
                           flagged.add(group)
                       if 'pull_request' in issue and issue['updated_at'] < review_cutoff:
                           check_pulls = True
@@ -196,11 +241,11 @@ jobs:
                       row[4] = max(row[4], issue['updated_at'])
                       if issue['node_id'] not in linked:
                           missing.add(issue['node_id'])
-                  if check_pulls and group not in waiting:
+                  if check_pulls:
                       for pr in pages(f'repos/{org}/{name}/pulls?state=open'):
                           if not pr.get('draft') and pr['updated_at'] < review_cutoff:
                               waiting.add(group)
-                              break
+                              reasons[group][pr['html_url']].add('PR idle 3d+')
                   row[4] = max(row[4], repo.get('pushed_at') or '')
                   for issue in pages(path + 'closed&sort=updated&direction=desc'):
                       row[4] = max(row[4], issue['updated_at'])
@@ -218,7 +263,7 @@ jobs:
                       input:{projectId:$project, contentId:$item}) { item { id } } }''', project=pid, item=item)
                   time.sleep(1)
               statuses = {n: classify(m, n in flagged, n in waiting) for n, m in stats.items()}
-              refresh_overview(pid, stats, drafts, statuses)
+              refresh_overview(pid, stats, drafts, statuses, reasons)
               if not daily:
                   return
               lines = [start, '## Executive summary', '', stamp + now.strftime('%H:%M UTC.'), '',
