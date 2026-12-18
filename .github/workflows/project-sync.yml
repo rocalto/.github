@@ -66,6 +66,52 @@ jobs:
                   raise RuntimeError('Private project required')
               return result
 
+          MARKER = '<!-- rocalto-overview:'
+          METRICS = {'Open issues': 'NUMBER', 'Open PRs': 'NUMBER',
+                     'Done 7d': 'NUMBER', 'Merged 7d': 'NUMBER', 'Last activity': 'DATE'}
+
+          def overview_fields(pid):
+              fields = graphql('''query($id:ID!) { node(id:$id) { ... on ProjectV2 {
+                  fields(first:100) { nodes { ... on ProjectV2Field { id name dataType } } }
+              } } }''', id=pid)['node']['fields']['nodes']
+              by_name = {f['name']: f for f in fields if f and 'name' in f}
+              ids = {}
+              for name, kind in METRICS.items():
+                  field = by_name.get(name)
+                  if not field:
+                      field = graphql('''mutation($input:CreateProjectV2FieldInput!) {
+                          createProjectV2Field(input:$input) {
+                              projectV2Field { ... on ProjectV2Field { id dataType } }
+                          }
+                      }''', input=dict(projectId=pid, name=name, dataType=kind))['createProjectV2Field']['projectV2Field']
+                  if field['dataType'] != kind:
+                      raise RuntimeError('Unexpected metric field type')
+                  ids[name] = field['id']
+              return ids
+
+          def refresh_overview(pid, stats, drafts):
+              fields = overview_fields(pid)
+              for name, metrics in sorted(stats.items(), key=lambda pair: pair[1][4], reverse=True):
+                  item = drafts.get(name)
+                  if not item:
+                      description = (f'{MARKER}{name} -->\n\n'
+                                     'GitHub Actions refreshes this row hourly. Done counts issues completed '
+                                     'in the last seven days. Merged counts pull requests merged in that period. '
+                                     'Last activity includes pushes and issue or pull request updates.')
+                      item = graphql('''mutation($input:AddProjectV2DraftIssueInput!) {
+                          addProjectV2DraftIssue(input:$input) { projectItem { id } }
+                      }''', input=dict(projectId=pid, title=name, body=description))['addProjectV2DraftIssue']['projectItem']
+                  values = item.get('fieldValues', {}).get('nodes', [])
+                  current = {v['field']['name']: v.get('number', v.get('date')) for v in values if v and v.get('field')}
+                  for field, value in zip(fields, metrics[:4] + [metrics[4][:10]]):
+                      if value == '' or current.get(field) == value:
+                          continue
+                      key = METRICS[field].lower()
+                      graphql('''mutation($input:UpdateProjectV2ItemFieldValueInput!) {
+                          updateProjectV2ItemFieldValue(input:$input) { projectV2Item { id } }
+                      }''', input=dict(projectId=pid, itemId=item['id'], fieldId=fields[field], value={key: value}))
+                      time.sleep(1)
+
           def sync():
               p = project()
               pid = p['id']
@@ -73,12 +119,24 @@ jobs:
               stamp = 'Updated ' + today + ' at '
               daily = stamp not in original or os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
               linked = set()
+              drafts = {}
               cursor = None
               while True:
                   batch = graphql('''query($id:ID!, $after:String) { node(id:$id) {
                       ... on ProjectV2 { items(first:100, after:$after) {
-                          nodes { content { ... on Issue { id } ... on PullRequest { id } } }
+                          nodes {
+                              id
+                              content { ... on Issue { id } ... on PullRequest { id } ... on DraftIssue { body } }
+                              fieldValues(first:30) { nodes {
+                                  ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2Field { name } } }
+                                  ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { name } } }
+                              } }
+                          }
                           pageInfo { hasNextPage endCursor } } } } }''', id=pid, after=cursor)['node']['items']
+                  for item in batch['nodes']:
+                      body = (item['content'] or {}).get('body') or ''
+                      if body.startswith(MARKER) and ' -->' in body:
+                          drafts[body[len(MARKER):].split(' -->', 1)[0]] = item
                   linked.update((item['content'] or {}).get('id') for item in batch['nodes'])
                   if not batch['pageInfo']['hasNextPage']:
                       break
@@ -98,23 +156,23 @@ jobs:
                       row[4] = max(row[4], issue['updated_at'])
                       if issue['node_id'] not in linked:
                           missing.add(issue['node_id'])
-                  if daily:
-                      row[4] = max(row[4], repo.get('pushed_at') or '')
-                      for issue in pages(path + 'closed&sort=updated&direction=desc'):
-                          row[4] = max(row[4], issue['updated_at'])
-                          if issue['updated_at'] < week:
-                              break
-                          if 'pull_request' in issue:
-                              if (issue['pull_request'].get('merged_at') or '') >= week:
-                                  row[3] += 1
-                          elif (issue['closed_at'] or '') >= week and issue.get('state_reason') not in ('not_planned', 'duplicate'):
-                              row[2] += 1
+                  row[4] = max(row[4], repo.get('pushed_at') or '')
+                  for issue in pages(path + 'closed&sort=updated&direction=desc'):
+                      row[4] = max(row[4], issue['updated_at'])
+                      if issue['updated_at'] < week:
+                          break
+                      if 'pull_request' in issue:
+                          if (issue['pull_request'].get('merged_at') or '') >= week:
+                              row[3] += 1
+                      elif (issue['closed_at'] or '') >= week and issue.get('state_reason') not in ('not_planned', 'duplicate'):
+                          row[2] += 1
               if not stats:
                   raise RuntimeError('No repositories available')
               for item in missing:
                   graphql('''mutation($project:ID!, $item:ID!) { addProjectV2ItemById(
                       input:{projectId:$project, contentId:$item}) { item { id } } }''', project=pid, item=item)
                   time.sleep(1)
+              refresh_overview(pid, stats, drafts)
               if not daily:
                   return
               lines = [start, '## Executive summary', '', stamp + now.strftime('%H:%M UTC.'), '',
