@@ -15,9 +15,9 @@ jobs:
     steps:
       - name: Create an installation token
         id: app
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: '6277117'
+          client-id: 'Iv23lisTr5D9AW3ieV2w'
           private-key: ${{ secrets.PROJECT_SYNC_PRIVATE_KEY }}
           owner: rocalto
       - name: Link open work and refresh the private project summary
