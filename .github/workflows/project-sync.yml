@@ -91,7 +91,7 @@ jobs:
 
           STATUS = 'Initiative status'
           OPTIONS = {
-              'Needs attention': ('RED', 'Open work has a blocked or urgent label, or a non-draft pull request has had no updates for three days.'),
+              'Needs attention': ('RED', 'Blocked, urgent or awaiting a pull request update.'),
               'Stalled': ('YELLOW', 'Work remains open after seven days without activity.'),
               'Active': ('GREEN', 'The initiative had activity in the last seven days.'),
               'Quiet': ('GRAY', 'No work is open and the initiative had no activity in the last seven days.'),
@@ -106,9 +106,10 @@ jobs:
               return 'Needs attention' if waiting else 'Active'
 
           def status_field(pid):
-              field = graphql('''query($id:ID!, $name:String!) { node(id:$id) { ... on ProjectV2 {
-                  field(name:$name) { ... on ProjectV2SingleSelectField { id options { id name } } }
-              } } }''', id=pid, name=STATUS)['node']['field']
+              nodes = graphql('''query($id:ID!) { node(id:$id) { ... on ProjectV2 {
+                  fields(first:100) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
+              } } }''', id=pid)['node']['fields']['nodes']
+              field = next((f for f in nodes if f and f.get('name') == STATUS), None)
               if field is None:
                   choices = [dict(name=n, color=c, description=d) for n, (c, d) in OPTIONS.items()]
                   field = graphql('''mutation($input:CreateProjectV2FieldInput!) {
@@ -253,6 +254,6 @@ jobs:
           try:
               sync()
           except Exception as error:
-              print('::error::Project sync failed at line', error.__traceback__.tb_next.tb_lineno, type(error).__name__, getattr(error, 'code', ''))
+              print('::error::Project sync failed at line', [frame.lineno for frame in __import__('traceback').extract_tb(error.__traceback__)], type(error).__name__, getattr(error, 'code', ''))
               sys.exit(1)
           print('Project sync completed.')
