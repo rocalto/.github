@@ -89,8 +89,40 @@ jobs:
                   ids[name] = field['id']
               return ids
 
-          def refresh_overview(pid, stats, drafts):
+          STATUS = 'Initiative status'
+          OPTIONS = {
+              'Needs attention': ('RED', 'Open work has a blocked or urgent label, or a non-draft pull request has had no updates for three days.'),
+              'Stalled': ('YELLOW', 'Work remains open after seven days without activity.'),
+              'Active': ('GREEN', 'The initiative had activity in the last seven days.'),
+              'Quiet': ('GRAY', 'No work is open and the initiative had no activity in the last seven days.'),
+          }
+          review_cutoff = (now - dt.timedelta(days=3)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+          def classify(metrics, flagged, waiting):
+              if flagged:
+                  return 'Needs attention'
+              if metrics[4] < week:
+                  return 'Stalled' if any(metrics[:2]) else 'Quiet'
+              return 'Needs attention' if waiting else 'Active'
+
+          def status_field(pid):
+              field = graphql('''query($id:ID!, $name:String!) { node(id:$id) { ... on ProjectV2 {
+                  field(name:$name) { ... on ProjectV2SingleSelectField { id options { id name } } }
+              } } }''', id=pid, name=STATUS)['node']['field']
+              if field is None:
+                  choices = [dict(name=n, color=c, description=d) for n, (c, d) in OPTIONS.items()]
+                  field = graphql('''mutation($input:CreateProjectV2FieldInput!) {
+                      createProjectV2Field(input:$input) { projectV2Field {
+                          ... on ProjectV2SingleSelectField { id options { id name } }
+                      } }
+                  }''', input=dict(projectId=pid, name=STATUS, dataType='SINGLE_SELECT',
+                                   singleSelectOptions=choices))['createProjectV2Field']['projectV2Field']
+              return field['id'], {option['name']: option['id'] for option in field['options']}
+
+          def refresh_overview(pid, stats, drafts, statuses):
               fields = overview_fields(pid)
+              status_id, options = status_field(pid)
+              fields[STATUS] = status_id
               for name, metrics in sorted(stats.items(), key=lambda pair: pair[1][4], reverse=True):
                   item = drafts.get(name)
                   if not item:
@@ -102,11 +134,11 @@ jobs:
                           addProjectV2DraftIssue(input:$input) { projectItem { id } }
                       }''', input=dict(projectId=pid, title=name, body=description))['addProjectV2DraftIssue']['projectItem']
                   values = item.get('fieldValues', {}).get('nodes', [])
-                  current = {v['field']['name']: v.get('number', v.get('date')) for v in values if v and v.get('field')}
-                  for field, value in zip(fields, metrics[:4] + [metrics[4][:10]]):
+                  current = {v['field']['name']: v.get('number', v.get('date', v.get('optionId'))) for v in values if v and v.get('field')}
+                  for field, value in zip(fields, metrics[:4] + [metrics[4][:10], options[statuses[name]]]):
                       if value == '' or current.get(field) == value:
                           continue
-                      key = METRICS[field].lower()
+                      key = 'singleSelectOptionId' if field == STATUS else METRICS[field].lower()
                       graphql('''mutation($input:UpdateProjectV2ItemFieldValueInput!) {
                           updateProjectV2ItemFieldValue(input:$input) { projectV2Item { id } }
                       }''', input=dict(projectId=pid, itemId=item['id'], fieldId=fields[field], value={key: value}))
@@ -129,6 +161,7 @@ jobs:
                               content { ... on Issue { id } ... on PullRequest { id } ... on DraftIssue { body } }
                               fieldValues(first:30) { nodes {
                                   ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2Field { name } } }
+                                  ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2SingleSelectField { name } } }
                                   ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { name } } }
                               } }
                           }
@@ -144,6 +177,7 @@ jobs:
 
               stats = defaultdict(lambda: [0, 0, 0, 0, ''])
               missing = set()
+              flagged, waiting = set(), set()
               for repo in pages('installation/repositories', 'repositories'):
                   if repo['owner']['login'].lower() != org:
                       continue
@@ -151,11 +185,21 @@ jobs:
                   group = name.rsplit('-', 1)[0] if name.endswith(('-desktop', '-backend', '-website', '-guide', '-archive')) else name
                   row = stats[group]
                   path = f'repos/{org}/{name}/issues?state='
+                  check_pulls = False
                   for issue in pages(path + 'open'):
+                      if any(label['name'].casefold() in {'blocked', 'urgent'} for label in issue['labels']):
+                          flagged.add(group)
+                      if 'pull_request' in issue and issue['updated_at'] < review_cutoff:
+                          check_pulls = True
                       row[int('pull_request' in issue)] += 1
                       row[4] = max(row[4], issue['updated_at'])
                       if issue['node_id'] not in linked:
                           missing.add(issue['node_id'])
+                  if check_pulls and group not in waiting:
+                      for pr in pages(f'repos/{org}/{name}/pulls?state=open'):
+                          if not pr.get('draft') and pr['updated_at'] < review_cutoff:
+                              waiting.add(group)
+                              break
                   row[4] = max(row[4], repo.get('pushed_at') or '')
                   for issue in pages(path + 'closed&sort=updated&direction=desc'):
                       row[4] = max(row[4], issue['updated_at'])
@@ -172,7 +216,8 @@ jobs:
                   graphql('''mutation($project:ID!, $item:ID!) { addProjectV2ItemById(
                       input:{projectId:$project, contentId:$item}) { item { id } } }''', project=pid, item=item)
                   time.sleep(1)
-              refresh_overview(pid, stats, drafts)
+              statuses = {n: classify(m, n in flagged, n in waiting) for n, m in stats.items()}
+              refresh_overview(pid, stats, drafts, statuses)
               if not daily:
                   return
               lines = [start, '## Executive summary', '', stamp + now.strftime('%H:%M UTC.'), '',
@@ -182,6 +227,13 @@ jobs:
                   lines.append(f'| {name} | {issues} | {pulls} | {done} | {merged} | {last[:10] or "Unknown"} |')
               lines.extend(['', 'Completion and merge counts cover the past seven days. Last activity includes pushes and updates to issues or pull requests.', '',
                             'GitHub Actions checks all repositories hourly for open issues and pull requests. The summary refreshes daily.', end])
+              lines[-1:] = ['', '### How the hourly overview assigns status', '',
+                            'The first matching rule sets the status. All dates use UTC.', '',
+                            '* **Needs attention** applies when an open issue or pull request has a blocked or urgent label.',
+                            '* **Stalled** means work remains open after seven days without activity.',
+                            '* **Quiet** means there is no open work and no activity in the past seven days.',
+                            '* **Needs attention** also applies when a non-draft pull request has gone three days without an update on an otherwise active initiative.',
+                            '* **Active** covers all other initiatives with activity in the past seven days.', end]
               block = '\n'.join(lines)
               current = project()['readme'] or ''
               if current != original or current.count(start) != current.count(end) or current.count(start) > 1:
