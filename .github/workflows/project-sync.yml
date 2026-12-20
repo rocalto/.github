@@ -2,8 +2,14 @@ name: Rocalto project sync
 on:
   schedule:
     - cron: '17 * * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'projects/workstreams-readme.md'
   workflow_dispatch:
-permissions: {}
+permissions:
+  contents: read
 concurrency:
   group: rocalto-project-sync
   cancel-in-progress: false
@@ -13,6 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Create an installation token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -26,7 +36,7 @@ jobs:
           APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           import datetime as dt
-          import json, os, sys, time, urllib.request
+          import json, os, sys, time, urllib.parse, urllib.request
           from collections import defaultdict
 
           org = 'rocalto'
@@ -199,7 +209,7 @@ jobs:
               pid = p['id']
               original = p['readme'] or ''
               stamp = 'Updated ' + today + ' at '
-              daily = stamp not in original or os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+              daily = stamp not in original or os.environ['GITHUB_EVENT_NAME'] in ('workflow_dispatch', 'push')
               linked = set()
               drafts = {}
               cursor = None
@@ -227,6 +237,7 @@ jobs:
                   cursor = batch['pageInfo']['endCursor']
 
               stats = defaultdict(lambda: [0, 0, 0, 0, ''])
+              repos_by_group = defaultdict(list)
               missing = set()
               flagged, waiting = set(), set()
               reasons = defaultdict(lambda: defaultdict(set))
@@ -235,6 +246,7 @@ jobs:
                       continue
                   name = repo['name']
                   group = name.rsplit('-', 1)[0] if name.endswith(('-desktop', '-backend', '-website', '-guide', '-archive')) else name
+                  repos_by_group[group].append(name)
                   row = stats[group]
                   path = f'repos/{org}/{name}/issues?state='
                   check_pulls = False
@@ -274,31 +286,103 @@ jobs:
               refresh_overview(pid, stats, drafts, statuses, reasons)
               if not daily:
                   return
-              lines = [start, '## Executive summary', '', stamp + now.strftime('%H:%M UTC.'), '',
-                       '| Workstream | Open issues | Open pull requests | Issues completed | Pull requests merged | Last activity |',
-                       '| --- | ---: | ---: | ---: | ---: | --- |']
-              for name, (issues, pulls, done, merged, last) in sorted(stats.items(), key=lambda entry: entry[1][4], reverse=True):
-                  lines.append(f'| {name} | {issues} | {pulls} | {done} | {merged} | {last[:10] or "Unknown"} |')
-              lines.extend(['', 'Completion and merge counts cover the past seven days. Last activity includes pushes and updates to issues or pull requests.', '',
-                            'GitHub Actions checks all repositories hourly for open issues and pull requests. The summary refreshes daily.', end])
-              lines[-1:] = ['', '### How the hourly overview assigns status', '',
-                            'The first matching rule sets the status. All dates use UTC.', '',
-                            '* **Needs attention** applies when an open issue or pull request has a blocked or urgent label.',
-                            '* **Stalled** means work remains open after seven days without activity.',
-                            '* **Quiet** means there is no open work and no activity in the past seven days.',
-                            '* **Needs attention** also applies when a non-draft pull request has gone three days without an update on an otherwise active initiative.',
-                            '* **Active** covers all other initiatives with activity in the past seven days.', end]
+              BADGES = {
+                  'Needs attention': '🔴 Needs attention',
+                  'Stalled': '🟡 Stalled',
+                  'Active': '🟢 Active',
+                  'Quiet': '⚪ Quiet',
+              }
+              STATUS_ORDER = {'Needs attention': 0, 'Stalled': 1, 'Active': 2, 'Quiet': 3}
+              PROJECTS = {
+                  'racomi': f'https://github.com/orgs/{org}/projects/1',
+                  'auralis': f'https://github.com/orgs/{org}/projects/3',
+              }
+
+              def search_link(kind, query, label):
+                  return f'[{label}](https://github.com/{kind}?q={urllib.parse.quote(query, safe="")})'
+
+              def group_link(name, repos):
+                  if name in PROJECTS:
+                      return f'[{name}]({PROJECTS[name]})'
+                  primary = name if name in repos else sorted(repos)[0]
+                  return f'[{name}](https://github.com/{org}/{primary})'
+
+              def count_link(count, repos, kind):
+                  if not count:
+                      return '0'
+                  ordered = sorted(repos)
+                  if len(ordered) == 1:
+                      return f'[{count}](https://github.com/{org}/{ordered[0]}/{kind})'
+                  scope = ' '.join(f'repo:{org}/{r}' for r in ordered)
+                  qualifier = 'is:issue' if kind == 'issues' else 'is:pr'
+                  return search_link(kind, f'is:open {qualifier} {scope}', count)
+
+              lines = [
+                  start,
+                  '## Executive summary',
+                  '',
+                  f'{stamp}{now.strftime("%H:%M UTC")} · [Sync runs](https://github.com/{org}/.github/actions/workflows/project-sync.yml)',
+                  '',
+                  '| Workstream | Status | Open issues | Open PRs | Done (7d) | Merged (7d) | Last activity |',
+                  '| --- | --- | ---: | ---: | ---: | ---: | --- |',
+              ]
+              totals = [0, 0, 0, 0]
+              ordered_stats = sorted(stats.items(), key=lambda entry: entry[1][4], reverse=True)
+              ordered_stats.sort(key=lambda entry: STATUS_ORDER[statuses[entry[0]]])
+              for name, (issues, pulls, done, merged, last) in ordered_stats:
+                  repos = repos_by_group[name]
+                  totals[0] += issues
+                  totals[1] += pulls
+                  totals[2] += done
+                  totals[3] += merged
+                  lines.append(
+                      f'| {group_link(name, repos)} | {BADGES[statuses[name]]} | '
+                      f'{count_link(issues, repos, "issues")} | {count_link(pulls, repos, "pulls")} | '
+                      f'{done} | {merged} | {last[:10] or "Unknown"} |'
+                  )
+              total_issues = search_link('issues', f'org:{org} is:open is:issue', f'**{totals[0]}**') if totals[0] else '**0**'
+              total_prs = search_link('pulls', f'org:{org} is:open is:pr', f'**{totals[1]}**') if totals[1] else '**0**'
+              lines.append(f'| **Total** | | {total_issues} | {total_prs} | **{totals[2]}** | **{totals[3]}** | |')
+
+              attention_lines = []
+              for name, _ in ordered_stats:
+                  if statuses[name] != 'Needs attention':
+                      continue
+                  for url, causes in sorted(reasons[name].items(), key=lambda pair: (pair[0].rsplit('/', 1)[0], int(pair[0].split('/')[-1]))):
+                      path = url.split('/')
+                      ref = f'{path[-3]}#{path[-1]}'
+                      attention_lines.append(f'* **{name}** ({", ".join(sorted(causes))}): [{ref}]({url})')
+              if attention_lines:
+                  lines.extend(['', '### Needs attention right now', '', *attention_lines])
+
+              lines.extend([
+                  '',
+                  'Completion and merge counts cover the past seven days. Last activity includes pushes and updates to issues or pull requests. '
+                  'GitHub Actions checks all repositories hourly and refreshes this summary daily (or immediately via workflow dispatch).',
+                  '',
+                  '<details>',
+                  '<summary>How the hourly overview assigns status</summary>',
+                  '',
+                  'The first matching rule sets the status. All dates use UTC.',
+                  '',
+                  '* **Needs attention** applies when an open issue or pull request has a `blocked` or `urgent` label.',
+                  '* **Stalled** means work remains open after seven days without activity.',
+                  '* **Quiet** means there is no open work and no activity in the past seven days.',
+                  '* **Needs attention** also applies when a non-draft pull request has gone three days without an update on an otherwise active initiative.',
+                  '* **Active** covers all other initiatives with activity in the past seven days.',
+                  '',
+                  '</details>',
+                  end,
+              ])
               block = '\n'.join(lines)
-              current = project()['readme'] or ''
-              if current != original or current.count(start) != current.count(end) or current.count(start) > 1:
-                  raise RuntimeError('Review README edits')
-              if start in current:
-                  before, _, rest = current.partition(start)
-                  if end not in rest:
-                      raise RuntimeError('Invalid summary markers')
-                  updated = before + block + rest.partition(end)[2]
-              else:
-                  updated = block + '\n\n' + current
+              with open('projects/workstreams-readme.md', encoding='utf-8') as f:
+                  template = f.read().strip()
+              if template.count(start) != 1 or template.count(end) != 1:
+                  raise RuntimeError('Invalid README template markers')
+              before, _, rest = template.partition(start)
+              if end not in rest:
+                  raise RuntimeError('Invalid README template markers')
+              updated = before + block + rest.partition(end)[2]
               graphql('''mutation($id:ID!, $body:String!) { updateProjectV2(
                   input:{projectId:$id, readme:$body}) { projectV2 { id } } }''', id=pid, body=updated)
               if project()['readme'] != updated:
